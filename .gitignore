@@ -28,3 +28,7 @@ docs/_build
 docs/generated
 docs/tutorials
 docs/sg_execution_times.rst
+
+
+# MPI Data
+test_mpi/MPI_Data
