@@ -4,8 +4,7 @@
 #
 # Author  : YOUR NAME
 # =============================================================================
-"""Fokker-Planck models of the particle magnetization: Brownian and Neel
-rotation.
+"""Fokker-Planck models of Brownian, Neel and coupled particle rotation.
 
 The density ``f(m, t)`` of the moments' directions on the unit sphere follows
 Brown's equation::
@@ -37,11 +36,15 @@ with RK4, all voxels at once, from the equilibrium some relaxation times before
 the period. Neel models are stiff (``tau_N`` is nanoseconds, and precession
 adds oscillating modes), so they are integrated voxel by voxel with an
 implicit BDF method, until the response is periodic.
+
+The coupled model evolves a joint density of the moment and easy-axis
+directions, using products of real spherical harmonics on the two spheres.
 """
 
 import math
 import warnings
 from concurrent.futures import ProcessPoolExecutor
+from numbers import Integral
 
 import numpy as np
 import scipy.sparse as sp
@@ -485,5 +488,226 @@ def neel_fokker_planck_model(
                 f"in degree {max_degree}: increase fp_max_degree for accuracy."
             )
         return moment * out
+
+    return model
+
+
+def _coupled_matrices(degree, anisotropy, damping, brownian_diffusion, neel_diffusion):
+    """Project Weizenecker's model 1 onto products Y(n) Y(m).
+
+    For U = sigma (n.m)^2, the axis drift is D_B grad_n U and the moment
+    drift is D_N [grad_m U + m x grad_m U / alpha], with the same moment
+    operators applied to the field potential beta B.m. Expand (n.m)^2 as
+    the sum of n_i n_j m_i m_j to assemble the weak form with sparse
+    Kronecker products of single-sphere integrals.
+    """
+    points, weights = _sphere_quadrature(degree + 3)
+    harmonics = real_spherical_harmonics(degree, points)
+    weighted = harmonics * weights
+    gradients = _surface_gradients(degree, points).transpose(1, 2, 0)
+    rotations = np.cross(gradients, points)
+    degrees = np.array([l for l, _ in _degree_order(degree)])
+    even = degrees % 2 == 0
+    laplacian = -(degrees * (degrees + 1)).astype(float)
+
+    def sparse(matrix):
+        # Drop quadrature and finite-difference residuals at structural zeros.
+        matrix[np.abs(matrix) < 1e-8] = 0.0
+        return sp.csr_matrix(matrix)
+
+    def kron(axis, moment):
+        return sp.kron(axis, moment, format="csr")
+
+    axis_identity = sp.eye(even.sum(), format="csr")
+    moment_identity = sp.eye(len(degrees), format="csr")
+    offset = brownian_diffusion * kron(
+        sp.diags(laplacian[even]), moment_identity
+    ) + neel_diffusion * kron(axis_identity, sp.diags(laplacian))
+
+    if anisotropy:
+        # The product gradient is tangent after contraction with grad Y.
+        for i in range(3):
+            for j in range(i, 3):
+                product = points[:, i] * points[:, j]
+                grad_product = (
+                    gradients[:, :, i] * points[:, j]
+                    + gradients[:, :, j] * points[:, i]
+                )
+                rot_product = (
+                    rotations[:, :, i] * points[:, j]
+                    + rotations[:, :, j] * points[:, i]
+                )
+                multiply = (weighted * product) @ harmonics.T
+                drift = (grad_product * weights) @ harmonics.T
+                precession = (rot_product * weights) @ harmonics.T
+                axis_indices = np.ix_(even, even)
+                # The i,j and j,i terms of the potential are identical.
+                strength = anisotropy * (1 if i == j else 2)
+                offset += strength * (
+                    brownian_diffusion
+                    * kron(sparse(drift[axis_indices]), sparse(multiply))
+                    + neel_diffusion
+                    * kron(
+                        sparse(multiply[axis_indices]),
+                        sparse(drift + precession / damping),
+                    )
+                )
+
+    field = [
+        neel_diffusion
+        * kron(
+            axis_identity,
+            sparse((gradients[:, :, i] + rotations[:, :, i] / damping) @ weighted.T),
+        )
+        for i in range(3)
+    ]
+    # Only the constant axis mode and degree-one moment modes contribute.
+    moment_rows = math.sqrt(4 * math.pi) * points.T @ weighted[:4].T
+    moment_rows[:, 0] = 0.0
+    # Integrate out the axis direction in the Boltzmann projection once.
+    alignment = (points @ points.T) ** 2
+    equilibrium = weighted[even] @ np.exp(anisotropy * (alignment - 1))
+    top = (degrees[even, None] == degrees[even][-1]) | (degrees == degree)
+    return offset, field, moment_rows, equilibrium, weighted, points, top.ravel()
+
+
+def coupled_brown_neel_fokker_planck_model(
+    moment: float,
+    beta: float,
+    brownian_relaxation_time: float,
+    neel_relaxation_time: float,
+    period: float,
+    max_degree: int,
+    anisotropy: float,
+    damping: float,
+    rtol: float = 1e-6,
+    atol: float = 1e-9,
+    tol: float = 1e-6,
+    max_periods: int = 50,
+):
+    """Return the periodic magnetization model of Weizenecker (2018).
+
+    This is model 1, equations (14) and (15), DOI 10.1088/1361-6560/aaa186.
+    The real orthonormal basis retains all moment modes through
+    ``max_degree`` and the even easy-axis degrees through the same cutoff,
+    since the uniaxial potential is invariant under axis reversal.
+
+    ``moment`` is the particle magnetic moment (A m²), ``beta`` is
+    ``moment / (k_B T)`` (1/T), and the Brownian and Neel relaxation times
+    and drive ``period`` are in seconds. ``anisotropy`` is
+    ``K V_c / (k_B T)`` and ``damping`` is the Gilbert damping.
+    ``rtol`` and ``atol`` control the CPU BDF integrator. The joint density
+    starts in equilibrium at the first field sample. Integration repeats
+    until the coefficient vector changes by at most ``tol`` relative to
+    its norm over a period boundary, up to ``max_periods`` periods.
+
+    The returned callable takes a real CPU tensor of periodic fields in
+    tesla, shaped ``(voxels, samples, 3)``, and returns the mean magnetic
+    moment at the same samples as a float64 tensor of the same shape.
+    """
+    for name, value in (
+        ("moment", moment),
+        ("beta", beta),
+        ("brownian_relaxation_time", brownian_relaxation_time),
+        ("neel_relaxation_time", neel_relaxation_time),
+        ("period", period),
+        ("damping", damping),
+        ("rtol", rtol),
+        ("atol", atol),
+        ("tol", tol),
+    ):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+    if not math.isfinite(anisotropy) or anisotropy < 0:
+        raise ValueError("anisotropy must be finite and nonnegative")
+    if not isinstance(max_degree, Integral) or max_degree < 2:
+        raise ValueError("max_degree must be an integer of at least 2")
+    if not isinstance(max_periods, Integral) or max_periods < 1:
+        raise ValueError("max_periods must be a positive integer")
+
+    offset, field, moment_rows, equilibrium, weighted, points, top = _coupled_matrices(
+        max_degree,
+        anisotropy,
+        damping,
+        0.5 / brownian_relaxation_time,
+        0.5 / neel_relaxation_time,
+    )
+
+    def model(B: torch.Tensor) -> torch.Tensor:
+        if B.ndim != 3 or B.shape[-1] != 3 or B.shape[1] < 2:
+            raise ValueError("B must have shape (voxels, samples >= 2, 3)")
+        if B.device.type != "cpu" or B.is_complex() or not torch.isfinite(B).all():
+            raise ValueError("B must be a finite real CPU tensor")
+        B = B.detach().to(torch.float64)
+        if B.shape[0] == 0:
+            return B
+        coefficients, weight, omega = _field_interpolation(B, period)
+        t_eval = np.linspace(0.0, period, B.shape[1] + 1)
+        directions = []
+        largest_top_share = 0.0
+        unconverged = 0
+        for c in coefficients:
+            spectrum = beta * weight[:, None] * c
+
+            def field_at(t):
+                return (np.exp(1j * omega * t) @ spectrum).real
+
+            def jac(t, _):
+                b = field_at(t)
+                return offset + b[0] * field[0] + b[1] * field[1] + b[2] * field[2]
+
+            def rhs(t, state):
+                b = field_at(t)
+                return (
+                    offset @ state
+                    + b[0] * (field[0] @ state)
+                    + b[1] * (field[1] @ state)
+                    + b[2] * (field[2] @ state)
+                )
+
+            exponent = points @ field_at(0.0)
+            a = ((equilibrium * np.exp(exponent - exponent.max())) @ weighted.T).ravel()
+            a /= 4 * math.pi * a[0]
+            for _ in range(max_periods):
+                solution = solve_ivp(
+                    rhs,
+                    (0.0, period),
+                    a,
+                    method="BDF",
+                    jac=jac,
+                    t_eval=t_eval,
+                    rtol=rtol,
+                    atol=atol,
+                )
+                if not solution.success:
+                    raise RuntimeError(
+                        f"Coupled Brown–Neel integration failed: {solution.message}"
+                    )
+                end = solution.y[:, -1]
+                if np.linalg.norm(end - a) <= tol * np.linalg.norm(a):
+                    break
+                a = end
+            else:
+                unconverged += 1
+
+            states = solution.y[:, :-1]
+            directions.append((moment_rows @ states[:4]).T)
+            top_share = np.linalg.norm(states[top], axis=0) / np.linalg.norm(
+                states, axis=0
+            )
+            largest_top_share = max(largest_top_share, top_share.max())
+
+        if unconverged:
+            warnings.warn(
+                f"The coupled Brown–Neel density did not reach periodicity in "
+                f"{max_periods} periods for {unconverged} voxel(s)."
+            )
+        if largest_top_share > 0.1:
+            warnings.warn(
+                f"The highest retained coupled Brown–Neel modes hold "
+                f"{largest_top_share:.1%} of the coefficient norm. "
+                "Increase fp_max_degree and check convergence."
+            )
+        return moment * torch.from_numpy(np.stack(directions))
 
     return model

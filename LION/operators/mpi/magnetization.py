@@ -45,11 +45,14 @@ def langevin_model(moment: float, beta: float):
 
 def model_of(geometry):
     """The magnetization model ``geometry.particle_model`` names, with the
-    geometry's tracer: "langevin", "brownian_fokker_planck" or "neel_fokker_planck"."""
-    
+    geometry's tracer parameters."""
+
     if geometry.particle_model == "langevin":
         return langevin_model(geometry.particle_moment, geometry.beta)
-    if geometry.particle_model == "brownian_fokker_planck":
+    if geometry.particle_model in (
+        "brownian_fokker_planck",
+        "brownian_fokker_planck_CUDA",
+    ):
         from LION.operators.mpi.fokker_planck import (
             brownian_fokker_planck_model,
             default_degree,
@@ -64,7 +67,14 @@ def model_of(geometry):
                 * geometry.brownian_relaxation_time
             )
             max_degree = default_degree(geometry.beta * geometry.max_field, omega_tau)
-        return brownian_fokker_planck_model(
+        factory = brownian_fokker_planck_model
+        if geometry.particle_model.endswith("_CUDA"):
+            from LION.operators.mpi.fokker_planck_cuda import (
+                brownian_fokker_planck_model_cuda,
+            )
+
+            factory = brownian_fokker_planck_model_cuda
+        return factory(
             moment=geometry.particle_moment,
             beta=geometry.beta,
             relaxation_time=geometry.brownian_relaxation_time,
@@ -72,7 +82,7 @@ def model_of(geometry):
             max_degree=int(max_degree),
         )
 
-    if geometry.particle_model == "neel_fokker_planck":
+    if geometry.particle_model in ("neel_fokker_planck", "neel_fokker_planck_CUDA"):
         from LION.operators.mpi.fokker_planck import (
             default_degree,
             neel_fokker_planck_model,
@@ -84,7 +94,14 @@ def model_of(geometry):
             max_degree = default_degree(
                 geometry.beta * geometry.max_field, anisotropy=geometry.anisotropy
             )
-        return neel_fokker_planck_model(
+        factory = neel_fokker_planck_model
+        if geometry.particle_model.endswith("_CUDA"):
+            from LION.operators.mpi.fokker_planck_cuda import (
+                neel_fokker_planck_model_cuda,
+            )
+
+            factory = neel_fokker_planck_model_cuda
+        return factory(
             moment=geometry.particle_moment,
             beta=geometry.beta,
             relaxation_time=geometry.neel_relaxation_time,
@@ -93,6 +110,23 @@ def model_of(geometry):
             anisotropy=geometry.anisotropy,
             damping=geometry.gilbert_damping,
             easy_axis=geometry.easy_axis,
+        )
+    if geometry.particle_model == "coupled_brown_neel_fokker_planck":
+        from LION.operators.mpi.fokker_planck import (
+            coupled_brown_neel_fokker_planck_model,
+        )
+
+        if geometry.fp_max_degree is None:
+            raise ValueError("Set fp_max_degree explicitly for the coupled model")
+        return coupled_brown_neel_fokker_planck_model(
+            moment=geometry.particle_moment,
+            beta=geometry.beta,
+            brownian_relaxation_time=geometry.brownian_relaxation_time,
+            neel_relaxation_time=geometry.neel_relaxation_time,
+            period=geometry.period,
+            max_degree=int(geometry.fp_max_degree),
+            anisotropy=geometry.anisotropy,
+            damping=geometry.gilbert_damping,
         )
     raise ValueError(
         f"Unknown particle_model {geometry.particle_model!r}: give the operator a "

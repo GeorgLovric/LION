@@ -88,10 +88,10 @@ def mixing_orders(bins, df, f_drive, max_order=30, tol=1e-3):
  
  
 # ---- shared reader for the /measurement group ---------------------------------------------
-_FLAGS = ["isFourierTransformed", "isFastFrameAxis", "isTransposed",
-          "isBackgroundCorrected", "isFramePermutation", "isFrequencySelection",
-          "isSpectralLeakageCorrected", "isSparsityTransformed"]
- 
+_FLAGS = ["isBackgroundCorrected", "isBackgroundFrame", "isFastFrameAxis", 
+          "isFourierTransformed", "isFramePermutation", "isFrequencySelection",
+          "isSpectralLeakageCorrected", "isTransferFunctionCorrected", "isSparsityTransformed", "isTransposed"]
+# system matrix also has "framePermutation"
  
 def _read_measurement_group(f, average_periods=True):
     """Return dict with data (C, K, N) complex spectra, flags, isBG, perm, bins, freq,

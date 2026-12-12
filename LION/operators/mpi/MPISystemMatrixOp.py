@@ -12,6 +12,7 @@ from typing import Callable
 
 import numpy as np
 import torch
+from tqdm.auto import tqdm
 
 from LION.operators.mpi.magnetization import model_of
 from LION.operators.mpi.mpi_geometry import MPIGeometry, check_geometry
@@ -41,6 +42,7 @@ class MPISystemMatrixOp(Operator):
     ``(voxels, samples, 3)`` T, to ``m_bar`` of the same shape, A m^2;
     ``None``: the geometry's ``particle_model``). The derivative is taken
     exactly, in the Fourier domain. ``chunk_size``: voxels computed at once.
+    Set ``verbose=1`` to report completed voxels after each chunk.
     ``S`` is scaled by ``geometry.reference_concentration``, so the domain is
     in units of it, and kept in complex64 on ``device`` (the CPU if None).
 
@@ -57,6 +59,7 @@ class MPISystemMatrixOp(Operator):
         device: DeviceLikeType | None = None,
         chunk_size: int = 1024,
         system_matrix: torch.Tensor | None = None,
+        verbose: int = 0,
     ):
         super().__init__(device=device)
         if not isinstance(geometry, MPIGeometry):
@@ -75,7 +78,11 @@ class MPISystemMatrixOp(Operator):
                 if magnetization_model is not None
                 else model_of(geometry)
             )
-            S = compute_system_matrix(geometry, model, chunk_size=chunk_size)
+            use_cuda = magnetization_model is None and geometry.particle_model.endswith("_CUDA")
+            S = compute_system_matrix(
+                geometry, model, chunk_size=chunk_size, verbose=verbose,
+                compute_device="cuda" if use_cuda else "cpu",
+            )
         else:
             S = torch.as_tensor(system_matrix)
             expected = (
@@ -183,11 +190,13 @@ def compute_system_matrix(
     geometry: MPIGeometry,
     model: Callable[[torch.Tensor], torch.Tensor],
     chunk_size: int = 1024,
+    verbose: int = 0,
+    compute_device: DeviceLikeType = "cpu",
 ) -> torch.Tensor:
     """The complex system matrix ``(channels, frequencies, voxels)`` of
     ``geometry`` with the magnetization model ``model``, per
-    ``geometry.reference_concentration``, computed in float64 on the CPU,
-    ``chunk_size`` voxels at a time."""
+    ``geometry.reference_concentration``, computed in float64 on ``compute_device``,
+    ``chunk_size`` voxels at a time. Set ``verbose=1`` for a progress bar."""
     positions = torch.from_numpy(geometry.voxel_positions())  # (N, 3) x, y, z
     gradient = torch.as_tensor(np.asarray(geometry.gradient, dtype=float))
     # amplitude = torch.as_tensor(np.asarray(geometry.drive_amplitude, dtype=float))
@@ -229,13 +238,25 @@ def compute_system_matrix(
     voxel_volume = float(np.prod(np.asarray(geometry.voxel_size, dtype=float)))
     scale = voxel_volume * float(geometry.reference_concentration)
 
+    positions = positions.to(compute_device)
+    gradient = gradient.to(compute_device)
+    drive = drive.to(compute_device)
+    selected = selected.to(compute_device)
+    channels = channels.to(compute_device)
+    sensitivity = sensitivity.to(compute_device)
+    derivative = derivative.to(compute_device)
     columns = []
-    for start in range(0, positions.shape[0], chunk_size):
-        r = positions[start : start + chunk_size]
-        B = gradient * r[:, None, :] + drive[None]  # (n, T, 3)
-        m_bar = model(B)
-        coefficients = torch.fft.rfft(m_bar, dim=1)[:, selected, :] / samples
-        dm_dt = derivative[None, :, None] * coefficients  # (n, F, 3)
-        u = -sensitivity * dm_dt[:, :, channels] * scale  # (n, F, C)
-        columns.append(u.permute(2, 1, 0))
+    with tqdm(
+        total=len(positions), desc="Building MPI system matrix", unit="voxel",
+        disable=verbose < 1,
+    ) as progress:
+        for start in range(0, positions.shape[0], chunk_size):
+            r = positions[start : start + chunk_size]
+            B = gradient * r[:, None, :] + drive[None]  # (n, T, 3)
+            m_bar = model(B)
+            coefficients = torch.fft.rfft(m_bar, dim=1)[:, selected, :] / samples
+            dm_dt = derivative[None, :, None] * coefficients  # (n, F, 3)
+            u = -sensitivity * dm_dt[:, :, channels] * scale  # (n, F, C)
+            columns.append(u.permute(2, 1, 0).cpu())
+            progress.update(len(r))
     return torch.cat(columns, dim=2)

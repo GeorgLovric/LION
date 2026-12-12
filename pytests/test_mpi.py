@@ -14,8 +14,16 @@ import pytest
 import torch
 
 from LION.operators.mpi import MPIGeometry, MPISystemMatrixOp
-from LION.operators.mpi.fokker_planck import brownian_fokker_planck_model
-from LION.operators.mpi.magnetization import langevin_model, langevin_over_argument
+from LION.operators.mpi.fokker_planck import (
+    brownian_fokker_planck_model,
+    coupled_brown_neel_fokker_planck_model,
+    neel_fokker_planck_model,
+)
+from LION.operators.mpi.magnetization import (
+    langevin_model,
+    langevin_over_argument,
+    model_of,
+)
 from LION.operators.mpi.mpi_geometry import check_geometry
 
 
@@ -135,3 +143,74 @@ def test_mpi_brownian_fokker_planck():
     assert torch.equal(again.system_matrix, op.system_matrix)
     with pytest.raises(ValueError, match="shape"):
         MPISystemMatrixOp(geo, system_matrix=op.system_matrix[:, :5])
+
+
+def test_mpi_coupled_brown_neel_field_response():
+    geo = MPIGeometry.default_parameters()
+    geo.particle_model = "coupled_brown_neel_fokker_planck"
+    with pytest.raises(ValueError, match="fp_max_degree"):
+        check_geometry(geo)
+    geo.fp_max_degree = 6
+    geo.easy_axis = None
+    # Set sigma = 0.5, so a low-order expansion resolves the joint density.
+    geo.anisotropy_constant *= 0.5 / geo.anisotropy
+    check_geometry(geo)
+
+    phase = torch.arange(24, dtype=torch.float64) * (2 * np.pi / 24)
+    field = torch.zeros(1, phase.numel(), 3, dtype=torch.float64)
+    field[:] = torch.tensor([0.12, -0.18, 0.25], dtype=torch.float64) / geo.beta
+    # In a static field the free axis integrates out of the Boltzmann
+    # marginal, leaving the Langevin moment even for nonzero anisotropy.
+    response = model_of(geo)(field)
+    expected = langevin_model(geo.particle_moment, geo.beta)(field)
+    torch.testing.assert_close(
+        response / geo.particle_moment,
+        expected / geo.particle_moment,
+        atol=2e-6,
+        rtol=0,
+    )
+
+    # With zero anisotropy the axis decouples. For a collinear AC field
+    # precession drops out and the response equals the isotropic Neel model.
+    period = 2e-5
+    tau = 3e-6
+    field.zero_()
+    field[0, :, 2] = (0.1 + 0.4 * phase.sin()) / geo.beta
+    coupled = coupled_brown_neel_fokker_planck_model(
+        1.0, geo.beta, 1e-5, tau, period, 4, 0.0, 0.1
+    )
+    neel = neel_fokker_planck_model(1.0, geo.beta, tau, period, 4, 0.0, 0.1)
+    torch.testing.assert_close(coupled(field), neel(field), atol=2e-6, rtol=0)
+
+    # With both mechanisms active, the relaxation of the free axis changes
+    # the driven response. Use two mobilities and a noncollinear field.
+    field[0, :, 0] = 0.3 * phase.cos() / geo.beta
+    fast_axis = coupled_brown_neel_fokker_planck_model(
+        1.0, geo.beta, 1e-6, tau, period, 4, 0.5, 0.3
+    )(field)
+    slow_axis = coupled_brown_neel_fokker_planck_model(
+        1.0, geo.beta, 3e-5, tau, period, 4, 0.5, 0.3
+    )(field)
+    assert torch.isfinite(fast_axis).all() and torch.isfinite(slow_axis).all()
+    assert (fast_axis - slow_axis).abs().max() > 1e-4
+
+
+@pytest.mark.parametrize("particle_model", ["brownian_fokker_planck", "neel_fokker_planck"])
+@pytest.mark.cuda
+def test_mpi_cuda_matches_reference_field_trace(particle_model):
+    geo = MPIGeometry.default_parameters()
+    geo.fp_max_degree = 4
+    # Keep this a small parity check independent of benchmark workloads.
+    geo.anisotropy_constant *= 0.2 / geo.anisotropy
+    geo.gyromagnetic_ratio /= 100
+    phase = 2 * torch.pi * torch.arange(32, dtype=torch.float64) / 32
+    B = torch.stack(
+        (0.30 * phase.sin(), 0.20 * phase.cos(), 0.05 + 0.02 * phase.sin()), dim=1
+    )
+    B = torch.stack((B, B * 0.7)) / geo.beta
+    geo.particle_model = particle_model
+    expected = model_of(geo)(B) / geo.particle_moment
+    geo.particle_model += "_CUDA"
+    check_geometry(geo)
+    actual = model_of(geo)(B) / geo.particle_moment
+    torch.testing.assert_close(actual, expected, atol=4e-6, rtol=0)

@@ -16,6 +16,13 @@ with 0.2.0 don't load.
 
 ### Added
 
+- **MPI**: `benchmarking_models.py` compares measured and simulated system
+  matrices on OpenMPIData phantom acquisitions and voxelizes the reference CAD.
+- **MPI**: coupled Brown–Néel Fokker–Planck magnetization following
+  Weizenecker (2018), selectable in `MPIGeometry` and callable on field traces.
+- **MPI**: batched PyTorch CUDA integrators for Brownian and Néel Fokker–Planck
+  magnetization, selected by the `_CUDA` particle-model suffix.
+
 - **Records** (`metadata.md`; #271–#298, #311, #312):
   - every saved model is a spec (the call that makes it again), read with
     torch's safe loader;

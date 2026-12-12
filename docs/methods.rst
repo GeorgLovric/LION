@@ -333,3 +333,45 @@ recovery. Everything above that uses an operator works with any of them that
 defines what it needs (e.g. ``autograd()`` to train through it).
 :doc:`tutorials/d14_beyond_ct` uses photocurrent mapping's, with the
 sparse-recovery tools and PnP.
+
+Magnetic particle imaging
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+On an NVIDIA GPU with CUDA-enabled PyTorch, select
+``particle_model="brownian_fokker_planck_CUDA"`` or
+``particle_model="neel_fokker_planck_CUDA"``. Both use double precision
+and integrate voxel batches on the current CUDA device. The Brownian model
+uses RK4. The Néel model uses implicit BDF2 steps, refining the time grid
+until the sampled periodic moments converge. Set ``chunk_size`` when
+building the operator to control the number of voxel traces held on the GPU.
+
+The coupled Brown–Néel Fokker–Planck model evolves the joint distribution of
+the magnetic moment and the rotating uniaxial easy axis. It uses Weizenecker's
+model 1 with a real spherical-harmonic expansion and a sparse CPU BDF solver.
+`Weizenecker, Physics in Medicine & Biology, 2018
+<https://doi.org/10.1088/1361-6560/aaa186>`_.
+
+Set ``particle_model="coupled_brown_neel_fokker_planck"`` and choose an
+explicit ``fp_max_degree`` of at least 2. Use ``model_of`` to check a trace
+before computing a system matrix. For a trial at weak field:
+
+.. code-block:: python
+
+    import torch
+
+    from LION.operators.mpi import MPIGeometry
+    from LION.operators.mpi.magnetization import model_of
+
+    geometry = MPIGeometry.default_parameters()
+    geometry.particle_model = "coupled_brown_neel_fokker_planck"
+    geometry.fp_max_degree = 4
+    geometry.anisotropy_constant *= 0.5 / geometry.anisotropy
+    phase = 2 * torch.pi * torch.arange(64, dtype=torch.float64) / 64
+    field = torch.zeros(1, 64, 3, dtype=torch.float64)
+    field[0, :, 0] = 0.1e-3 * phase.sin()
+    moments = model_of(geometry)(field)
+
+The field samples cover one period, excluding the repeated endpoint.
+Increase the degree and compare traces to assess truncation error at the
+field strength and anisotropy of interest. The joint state grows roughly
+as the fourth power of the degree.

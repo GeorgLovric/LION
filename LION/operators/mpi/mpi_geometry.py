@@ -42,7 +42,14 @@ _ARRAY_NAMES = _TRIPLE_NAMES | {
     "easy_axis",
 }
 MODES = ("lissajous", "radial")
-PARTICLE_MODELS = ("langevin", "brownian_fokker_planck", "neel_fokker_planck")
+PARTICLE_MODELS = (
+    "langevin",
+    "brownian_fokker_planck",
+    "neel_fokker_planck",
+    "coupled_brown_neel_fokker_planck",
+    "brownian_fokker_planck_CUDA",
+    "neel_fokker_planck_CUDA",
+)
 _MU_0 = 4e-7 * math.pi
 _K_B = 1.380649e-23
 
@@ -112,6 +119,13 @@ class MPIGeometry(OperatorParameters):
       and ``gyromagnetic_ratio`` (rad/(s T)); same ``fp_max_degree``. Much
       slower again (seconds to minutes per voxel), and the cost grows
       steeply with the core size: prefer cores of about 20 nm.
+    - "brownian_fokker_planck_CUDA" and "neel_fokker_planck_CUDA": optional
+      CUDA integrators with the same tracer and harmonic parameters.
+    - "coupled_brown_neel_fokker_planck": joint rotation of the moment and
+      the particle's uniaxial easy axis (Weizenecker, 2018, model 1). Uses
+      the Brownian fluid parameters and the Neel magnetic parameters.
+      Set ``fp_max_degree`` explicitly to at least 2. The harmonic state
+      grows roughly as the fourth power of the degree.
 
     ``check_geometry()`` checks that the geometry is complete and consistent.
     It runs when an operator is built from it and when it is saved.
@@ -347,12 +361,13 @@ class MPIGeometry(OperatorParameters):
         check_geometry(self)
         return super().serialize()
 
-    def make_operator(self):
+    def make_operator(self, *, chunk_size: int = 1024, verbose: int = 0):
         """The model-based MPI operator for this geometry
-        (``MPISystemMatrixOp``)."""
+        (``MPISystemMatrixOp``). Set ``verbose=1`` to show progress after each
+        batch of ``chunk_size`` voxels."""
         from LION.operators.mpi.MPISystemMatrixOp import MPISystemMatrixOp
 
-        return MPISystemMatrixOp(self)
+        return MPISystemMatrixOp(self, chunk_size=chunk_size, verbose=verbose)
 
     @property
     def split_count(self) -> int:
@@ -393,8 +408,10 @@ class MPIGeometry(OperatorParameters):
     @staticmethod
     def default_parameters():
         """
+        Parameters used: https://magneticparticleimaging.github.io/OpenMPIData.jl/latest/calibration.html
+        
         A 2D Bruker-like scanner: 2.5 MHz base frequency, dividers 102 and
-        96 (about 24.5 and 26.0 kHz), 12 mT drive amplitude, gradient -1, -1,
+        96 (about 24.5 and 26.0 kHz, giving a 17/16 frequency ratio), 12 mT drive amplitude, gradient -1, -1,
         2 T/m, x and y receive coils; a 24 x 24 mm field of view of 32 x 32
         voxels (1 mm slice); 30 nm Langevin particles (magnetite, 293 K),
         images in units of 1e18 particles/m^3; frequencies from 80 kHz. For the Fokker-Planck model: 50 nm
@@ -404,8 +421,8 @@ class MPIGeometry(OperatorParameters):
         return MPIGeometry(                                 # From MNPDynamics.jl, the default parameters for Néel Fokker-Planck model are:
             mode="lissajous",                               #
             plot_trajectory=False,                          # Do you want to plot the trajectory of the FFP? (default: False)
-            image_shape=[1, 32, 32],                        #
-            image_size=[1e-3, 24e-3, 24e-3],                #
+            image_shape=[1, 19, 19],                        # (z, y, x) in voxels –> get an error when z>1, because the FFP trajectory is 2D and the system matrix is computed for a single slice
+            image_size=[12e-3, 24e-3, 24e-3],               # Sampled FoV
             gradient=[-1.0, -1.0, 2.0],                     #
             drive_amplitude=[12e-3, 12e-3, 0.0],            #
             base_frequency=2.5e6,                           #
@@ -477,13 +494,23 @@ class MPIGeometry(OperatorParameters):
             f"Tracer = {self.particle_model}, d = {self.core_diameter} m, "
             f"M_S = {self.saturation_magnetization} A/m, T = {self.temperature} K"
         )
-        if self.particle_model == "brownian_fokker_planck":
+        particle_model = str(self.particle_model).removesuffix("_CUDA")
+        coupled = particle_model == "coupled_brown_neel_fokker_planck"
+        if particle_model == "brownian_fokker_planck" or coupled:
             string.append(
                 f"d_H = {self.hydrodynamic_diameter} m, viscosity = "
                 f"{self.viscosity} Pa s, tau_B = "
                 f"{self.brownian_relaxation_time * 1e6:.3g} us"
             )
-        elif self.particle_model == "neel_fokker_planck":
+        if coupled:
+            string.append(
+                f"K = {self.anisotropy_constant} J/m^3 (sigma = "
+                f"{self.anisotropy:.3g}) with a rotating easy axis, "
+                f"alpha = {self.gilbert_damping}, "
+                f"tau_N = {self.neel_relaxation_time * 1e9:.3g} ns, "
+                f"fp_max_degree = {self.fp_max_degree}"
+            )
+        elif particle_model == "neel_fokker_planck":
             string.append(
                 f"K = {self.anisotropy_constant} J/m^3 (sigma = "
                 f"{self.anisotropy:.3g}) along {np.asarray(self.easy_axis).tolist()}, "
@@ -573,8 +600,10 @@ def check_geometry(geometry: MPIGeometry) -> None:
       ``hydrodynamic_diameter`` (at least ``core_diameter``) and
       ``viscosity`` are positive; for "neel_fokker_planck",
       ``anisotropy_constant`` is at least 0, ``easy_axis`` 3 numbers not all
-      0, ``gilbert_damping`` and ``gyromagnetic_ratio`` positive; for both,
-      ``fp_max_degree`` is None or a whole number of at least 1.
+      0, ``gilbert_damping`` and ``gyromagnetic_ratio`` positive. These models
+      accept ``fp_max_degree`` of None or a whole number of at least 1.
+      The coupled model requires both sets of physical parameters except
+      for the fixed ``easy_axis``, and a whole ``fp_max_degree`` of at least 2.
 
     It warns (does not raise) when the gradient does not sum to 0 (not a field
     Maxwell's equations allow) and when the trajectory does not cover the
@@ -718,12 +747,14 @@ def check_geometry(geometry: MPIGeometry) -> None:
         value = getattr(geometry, name)
         if not _positive(value) or np.ndim(value) != 0:
             problems.append(f"{name} must be a positive number, it is {value}")
-    if geometry.particle_model == "brownian_fokker_planck":
+    particle_model = str(geometry.particle_model).removesuffix("_CUDA")
+    coupled = particle_model == "coupled_brown_neel_fokker_planck"
+    if particle_model == "brownian_fokker_planck" or coupled:
         d_h = geometry.hydrodynamic_diameter
         if not _positive(d_h) or np.ndim(d_h) != 0:
             problems.append(
                 f"hydrodynamic_diameter must be a positive number for "
-                f"brownian_fokker_planck, it is {d_h}"
+                f"{geometry.particle_model}, it is {d_h}"
             )
         elif _positive(geometry.core_diameter) and d_h < geometry.core_diameter:
             problems.append(
@@ -734,32 +765,39 @@ def check_geometry(geometry: MPIGeometry) -> None:
             problems.append(
                 f"viscosity must be a positive number, it is {geometry.viscosity}"
             )
-    if geometry.particle_model == "neel_fokker_planck":
+    if particle_model == "neel_fokker_planck" or coupled:
         K = geometry.anisotropy_constant
         if _is_unset(K) or not _finite_numbers(K) or np.ndim(K) != 0 or K < 0:
             problems.append(
                 f"anisotropy_constant must be a number of at least 0, it is {K}"
             )
-        axis = geometry.easy_axis
-        if (
-            _is_unset(axis)
-            or not _finite_numbers(axis, 3)
-            or not np.any(np.asarray(axis, dtype=float) != 0)
-        ):
-            problems.append(
-                f"easy_axis must be 3 numbers (x, y, z), not all 0, it is {axis}"
-            )
+        if not coupled:
+            axis = geometry.easy_axis
+            if (
+                _is_unset(axis)
+                or not _finite_numbers(axis, 3)
+                or not np.any(np.asarray(axis, dtype=float) != 0)
+            ):
+                problems.append(
+                    f"easy_axis must be 3 numbers (x, y, z), not all 0, it is {axis}"
+                )
         for name in ("gilbert_damping", "gyromagnetic_ratio"):
             value = getattr(geometry, name)
             if not _positive(value) or np.ndim(value) != 0:
                 problems.append(f"{name} must be a positive number, it is {value}")
-    if geometry.particle_model in ("brownian_fokker_planck", "neel_fokker_planck"):
+    if geometry.particle_model in PARTICLE_MODELS[1:]:
         L = geometry.fp_max_degree
+        minimum_degree = 2 if coupled else 1
+        if coupled and L is None:
+            problems.append("Set fp_max_degree explicitly for the coupled model")
         if L is not None and (
-            not _finite_numbers(L) or np.ndim(L) != 0 or int(L) != L or L < 1
+            not _finite_numbers(L)
+            or np.ndim(L) != 0
+            or int(L) != L
+            or L < minimum_degree
         ):
             problems.append(
-                f"fp_max_degree must be a whole number of at least 1 (or None), "
+                f"fp_max_degree must be a whole number of at least {minimum_degree}, "
                 f"it is {L}"
             )
 
